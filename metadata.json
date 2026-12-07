@@ -1,0 +1,6 @@
+{
+  "name": "EcoSort AI",
+  "description": "Smart classroom waste segregation using AI image recognition. Identify paper, plastic, metal, organic, and general waste with bin guidance and analytics.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
