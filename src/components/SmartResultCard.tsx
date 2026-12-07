@@ -109,7 +109,9 @@ export function SmartResultCard({
               {/* Per-Item Breakdown */}
               <div className="space-y-3">
                 {result.detectedItems.map((item, idx) => {
-                  const meta = WASTE_CATEGORIES[item.wasteCategory];
+                  const meta =
+                    WASTE_CATEGORIES[item.wasteCategory] ??
+                    WASTE_CATEGORIES['General Waste'];
                   return (
                     <div
                       key={`${item.identifiedObject}-${idx}`}
@@ -308,7 +310,9 @@ export function SmartResultCard({
   }
 
   // Single classified item view
-  const categoryMeta = WASTE_CATEGORIES[result.wasteCategory];
+  const categoryMeta =
+    WASTE_CATEGORIES[result.wasteCategory as keyof typeof WASTE_CATEGORIES] ??
+    WASTE_CATEGORIES['General Waste'];
 
   return (
     <motion.div

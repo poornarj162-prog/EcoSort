@@ -177,7 +177,9 @@ export function HistoryView({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {filteredRecords.map((record) => {
-                const meta = WASTE_CATEGORIES[record.wasteCategory];
+                const meta =
+                  WASTE_CATEGORIES[record.wasteCategory] ??
+                  WASTE_CATEGORIES['General Waste'];
                 return (
                   <article
                     key={record.id}
@@ -318,7 +320,7 @@ export function HistoryView({
                 className="w-full max-h-64 object-contain rounded-2xl bg-slate-50 border border-slate-200"
               />
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
-                <span className={`inline-flex items-center gap-1 font-semibold ${WASTE_CATEGORIES[inspectedRecord.wasteCategory].textColor}`}>
+                <span className={`inline-flex items-center gap-1 font-semibold ${(WASTE_CATEGORIES[inspectedRecord.wasteCategory] ?? WASTE_CATEGORIES['General Waste']).textColor}`}>
                   <WasteCategoryIcon category={inspectedRecord.wasteCategory} size="sm" />
                   {inspectedRecord.wasteCategory}
                 </span>

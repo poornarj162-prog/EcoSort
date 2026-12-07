@@ -185,8 +185,8 @@ export function AnalyticsView({ records, onNavigate }: AnalyticsViewProps) {
                 </p>
               </div>
 
-              <div className="h-76 w-full">
-                <ResponsiveContainer width="100%" height="100%">
+              <div className="h-76 w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                   <BarChart
                     data={chartData}
                     margin={{ top: 12, right: 12, left: -12, bottom: 4 }}
@@ -237,8 +237,8 @@ export function AnalyticsView({ records, onNavigate }: AnalyticsViewProps) {
                 </p>
               </div>
 
-              <div className="relative h-56 w-full">
-                <ResponsiveContainer width="100%" height="100%">
+              <div className="relative h-56 w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                   <PieChart>
                     <Pie
                       data={nonZeroDonutData}
@@ -330,8 +330,8 @@ export function AnalyticsView({ records, onNavigate }: AnalyticsViewProps) {
               </span>
             </div>
 
-            <div className="h-56 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-56 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                 <AreaChart
                   data={stats.dailyActivity}
                   margin={{ top: 10, right: 16, left: -16, bottom: 4 }}
@@ -448,7 +448,9 @@ export function AnalyticsView({ records, onNavigate }: AnalyticsViewProps) {
 
               <div className="divide-y divide-slate-100">
                 {recentScans.map((scan) => {
-                  const meta = WASTE_CATEGORIES[scan.wasteCategory];
+                  const meta =
+                    WASTE_CATEGORIES[scan.wasteCategory] ??
+                    WASTE_CATEGORIES['General Waste'];
                   return (
                     <div
                       key={scan.id}

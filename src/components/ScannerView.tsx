@@ -28,10 +28,16 @@ interface ScannerViewProps {
 
 const ACCEPTED_TYPES = new Set([
   'image/jpeg',
+  'image/jpg',
   'image/png',
   'image/webp',
   'image/gif',
+  'image/bmp',
+  'image/avif',
 ]);
+
+const ACCEPTED_EXTENSIONS = /\.(jpe?g|jfif|png|webp|gif|bmp|avif)$/i;
+const HEIC_PATTERN = /\.(heic|heif)$/i;
 
 const ANALYSIS_STAGES = [
   { label: 'Image Received', pct: 25 },
@@ -185,13 +191,36 @@ export function ScannerView({
     setErrorMessage(null);
     setStatusMessage(null);
 
-    if (!ACCEPTED_TYPES.has(file.type.toLowerCase())) {
-      setErrorMessage('Please select a JPEG, PNG, WebP, or GIF image.');
+    const lowerType = file.type.toLowerCase();
+    const fileName = file.name || '';
+
+    if (
+      lowerType === 'image/heic' ||
+      lowerType === 'image/heif' ||
+      HEIC_PATTERN.test(fileName)
+    ) {
+      setErrorMessage(
+        'HEIC/HEIF photos are not supported directly in this browser. Please select a JPEG, PNG, or WebP image, or use the Live Camera.',
+      );
       return;
     }
 
-    if (file.size > 15 * 1024 * 1024) {
-      setErrorMessage('Please choose an image smaller than 15 MB.');
+    const hasValidType = lowerType ? ACCEPTED_TYPES.has(lowerType) : false;
+    const hasValidExtension = ACCEPTED_EXTENSIONS.test(fileName);
+    if (!hasValidType && !hasValidExtension) {
+      setErrorMessage(
+        'Unsupported file format. Please choose a JPEG, PNG, WebP, or GIF image.',
+      );
+      return;
+    }
+
+    if (file.size === 0) {
+      setErrorMessage('The selected image file is empty. Please choose another photo.');
+      return;
+    }
+
+    if (file.size > 25 * 1024 * 1024) {
+      setErrorMessage('Please choose an image smaller than 25 MB.');
       return;
     }
 
@@ -204,10 +233,12 @@ export function ScannerView({
         setSavedRecordId(null);
         setMultiSaved(false);
         setFeedback(null);
+      } else {
+        setErrorMessage('Could not read the selected image file.');
       }
     };
     reader.onerror = () => {
-      setErrorMessage('Could not read the selected file.');
+      setErrorMessage('Could not read the selected file. Please try another image.');
     };
     reader.readAsDataURL(file);
   };
@@ -252,6 +283,10 @@ export function ScannerView({
     setStatusMessage(null);
 
     let stageTimer: number | null = null;
+    const abortController = new AbortController();
+    const requestTimeout = window.setTimeout(() => {
+      abortController.abort();
+    }, 40_000);
 
     try {
       // Stage 0 -> 1: Prepare & encode image client-side
@@ -266,6 +301,7 @@ export function ScannerView({
       const response = await fetch('/api/analyze-waste', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: abortController.signal,
         body: JSON.stringify({
           imageBase64: prepared.base64,
           mimeType: prepared.mimeType,
@@ -275,14 +311,28 @@ export function ScannerView({
       if (stageTimer !== null) {
         window.clearTimeout(stageTimer);
       }
+      window.clearTimeout(requestTimeout);
 
-      const payload = (await response.json()) as WasteAnalysisResponse & {
-        error?: string;
-      };
+      const rawResponseText = await response.text();
+      let payload: (WasteAnalysisResponse & { error?: string }) | null = null;
+      if (rawResponseText) {
+        try {
+          payload = JSON.parse(rawResponseText) as WasteAnalysisResponse & {
+            error?: string;
+          };
+        } catch {
+          payload = null;
+        }
+      }
 
-      if (!response.ok) {
+      if (!response.ok || !payload) {
         throw new Error(
-          payload.error || `Server returned status ${response.status}`,
+          payload?.error ||
+            (response.status === 503
+              ? 'The Gemini Vision service is temporarily busy. Please wait a moment and retry.'
+              : response.status === 413
+                ? 'The uploaded image was too large for the server. Please try a smaller photo.'
+                : `Server returned status ${response.status}. Please try again.`),
         );
       }
 
@@ -325,11 +375,19 @@ export function ScannerView({
       if (stageTimer !== null) {
         window.clearTimeout(stageTimer);
       }
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Unexpected error while analyzing image.';
-      setErrorMessage(msg);
+      window.clearTimeout(requestTimeout);
+
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMessage(
+          'Analysis timed out because the server took too long to respond. Please click Retry Analysis.',
+        );
+      } else {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Unexpected error while analyzing image.';
+        setErrorMessage(msg);
+      }
     } finally {
       setIsAnalyzing(false);
     }
@@ -473,20 +531,40 @@ export function ScannerView({
       {errorMessage && (
         <div
           role="alert"
-          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3.5 flex items-start justify-between gap-3 text-rose-900"
+          className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-900"
         >
           <div className="flex items-start gap-2.5">
             <AlertCircle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
             <p className="text-sm leading-relaxed">{errorMessage}</p>
           </div>
-          <button
-            type="button"
-            onClick={() => setErrorMessage(null)}
-            aria-label="Dismiss error message"
-            className="text-rose-700 hover:text-rose-900 p-1 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            {previewUrl && !isAnalyzing && (
+              <button
+                type="button"
+                onClick={() => void handleAnalyze()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Analysis</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleSwitchMode('demo')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-300 bg-white hover:bg-rose-100/60 text-rose-900 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>Demo Mode</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              aria-label="Dismiss error message"
+              className="text-rose-700 hover:text-rose-900 p-1 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -514,10 +592,11 @@ export function ScannerView({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/jpeg,image/png,image/webp,image/gif"
+        accept="image/jpeg,image/png,image/webp,image/gif,image/*"
         className="hidden"
         onChange={(event) => {
           const file = event.target.files?.[0];
+          event.target.value = '';
           if (file) {
             setScannerMode('live');
             loadSelectedFile(file);

@@ -33,7 +33,11 @@ function persistRecords(records: ScanRecord[]): void {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records.slice(0, 25)));
     } catch {
-      // Ignore storage write failure silently if private mode blocks localStorage
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records.slice(0, 10)));
+      } catch {
+        // Ignore storage write failure silently if private mode blocks localStorage
+      }
     }
   }
 }
@@ -165,34 +169,56 @@ export function computeLocalStats(records: ScanRecord[]): LocalPrototypeStats {
 
 export async function prepareImageForAnalysis(
   sourceDataUrl: string,
-  maxDimension = 1200,
-  quality = 0.84,
+  maxDimension = 1024,
+  quality = 0.82,
 ): Promise<{ base64: string; mimeType: string; previewDataUrl: string }> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const scale = Math.min(1, maxDimension / Math.max(img.width, img.height));
-      const targetWidth = Math.max(1, Math.round(img.width * scale));
-      const targetHeight = Math.max(1, Math.round(img.height * scale));
+      const width = img.naturalWidth || img.width;
+      const height = img.naturalHeight || img.height;
+      if (!width || !height) {
+        reject(new Error('Selected image has invalid dimensions. Please try another photo.'));
+        return;
+      }
+
+      const scale = Math.min(1, maxDimension / Math.max(width, height));
+      const targetWidth = Math.max(1, Math.round(width * scale));
+      const targetHeight = Math.max(1, Math.round(height * scale));
 
       const canvas = document.createElement('canvas');
       canvas.width = targetWidth;
       canvas.height = targetHeight;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        reject(new Error('Canvas context unavailable'));
+        reject(new Error('Canvas image processing is unavailable in this browser.'));
         return;
       }
+
+      // Fill white background so transparent PNG/WebP images convert cleanly to JPEG
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetWidth, targetHeight);
       ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
       const jpegDataUrl = canvas.toDataURL('image/jpeg', quality);
       const base64 = jpegDataUrl.split(',')[1] ?? '';
+      if (!base64) {
+        reject(new Error('Could not encode the uploaded image. Please try a different photo.'));
+        return;
+      }
+
       resolve({
         base64,
         mimeType: 'image/jpeg',
         previewDataUrl: jpegDataUrl,
       });
     };
-    img.onerror = () => reject(new Error('Could not decode selected image file.'));
+    img.onerror = () =>
+      reject(
+        new Error(
+          'Could not decode this image file. Please try a standard JPEG, PNG, or WebP photo.',
+        ),
+      );
     img.src = sourceDataUrl;
   });
 }

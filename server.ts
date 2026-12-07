@@ -30,6 +30,7 @@ const PORT =
 const HOST = getCliFlag('--host') || process.env.HOST || '0.0.0.0';
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
+  'image/jpg',
   'image/png',
   'image/webp',
   'image/gif',
@@ -39,7 +40,7 @@ const MIN_CLASSIFICATION_CONFIDENCE = 45;
 
 // Simple in-memory rate limit bucket per client IP to protect upstream quota
 const rateWindowMs = 60_000;
-const maxRequestsPerWindow = 20;
+const maxRequestsPerWindow = 30;
 const ipBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function checkRateLimit(clientIp: string): { allowed: boolean; retryAfterSec: number } {
@@ -114,6 +115,150 @@ CRITICAL CLASSIFICATION & SAFETY RULES:
 const CONFIDENCE_NOTE =
   'AI visual confidence estimate (0–100%), not verified accuracy or a calibrated probability.';
 
+const RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    status: {
+      type: Type.STRING,
+      description:
+        'Must be one of: classified, multiple_items, not_waste, unclear',
+    },
+    identifiedObject: {
+      type: Type.STRING,
+      description:
+        'Name of the main waste object, summary for multiple items, or brief description of unrelated/unclear scene.',
+    },
+    wasteCategory: {
+      type: Type.STRING,
+      description:
+        'Must be one of: Paper, Plastic, Metal, Organic Waste, General Waste, or None (when status is not_waste, unclear, or mixed multiple_items).',
+    },
+    confidenceEstimate: {
+      type: Type.INTEGER,
+      description:
+        'Estimated AI visual certainty from 0 to 100 (0 when not_waste, unclear, or mixed multiple_items).',
+    },
+    explanation: {
+      type: Type.STRING,
+      description:
+        '1 to 2 plain-language sentences explaining the visual cues, or politely explaining why no waste was classified.',
+    },
+    recommendedBin: {
+      type: Type.STRING,
+      description:
+        'Suggested campus disposal bin (e.g., "Blue Recycling Bin — Paper & Cardboard", "Yellow Recycling Bin — Clean Plastics", "Grey Recycling Bin — Metal & Aluminum", "Green Compost Bin — Organics & Food Scraps", "Neutral Grey Landfill Bin — General Waste", or "Separate by item below" / "No bin assigned").',
+    },
+    disposalTip: {
+      type: Type.STRING,
+      description:
+        'Practical, safe recycling or disposal tip for preparing and binning the item.',
+    },
+    safetyNote: {
+      type: Type.STRING,
+      description:
+        'Short practical safety note (e.g. sharp edges, leftover liquids, e-waste/battery warning, or general safe handling). Empty string if none needed.',
+    },
+    multiItemNote: {
+      type: Type.STRING,
+      description:
+        'Short summary list of detected items when status is multiple_items; empty string otherwise.',
+    },
+    detectedItems: {
+      type: Type.ARRAY,
+      description:
+        'Array of each distinct waste item identified in the image (1 item when classified, 2-6 items when multiple_items, empty array when not_waste or unclear).',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          identifiedObject: {
+            type: Type.STRING,
+            description: 'Specific name of this individual waste item.',
+          },
+          wasteCategory: {
+            type: Type.STRING,
+            description:
+              'Must be one of: Paper, Plastic, Metal, Organic Waste, General Waste.',
+          },
+          confidenceEstimate: {
+            type: Type.INTEGER,
+            description:
+              'Estimated AI visual certainty (45 to 100) for this specific item.',
+          },
+          explanation: {
+            type: Type.STRING,
+            description: 'Brief 1-sentence reason for this item classification.',
+          },
+          recommendedBin: {
+            type: Type.STRING,
+            description: 'Suggested disposal bin for this specific item.',
+          },
+          disposalTip: {
+            type: Type.STRING,
+            description: 'Safe, practical recycling or disposal tip for this item.',
+          },
+        },
+        required: [
+          'identifiedObject',
+          'wasteCategory',
+          'confidenceEstimate',
+          'explanation',
+          'recommendedBin',
+          'disposalTip',
+        ],
+      },
+    },
+  },
+  required: [
+    'status',
+    'identifiedObject',
+    'wasteCategory',
+    'confidenceEstimate',
+    'explanation',
+    'recommendedBin',
+    'disposalTip',
+    'safetyNote',
+    'multiItemNote',
+    'detectedItems',
+  ],
+};
+
+function isNonRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('400') ||
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('404') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('PERMISSION_DENIED')
+  );
+}
+
+function isTransientHighDemandError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : 0;
+  return (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('DEADLINE_EXCEEDED')
+  );
+}
+
+function stripJsonCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
 async function callGeminiWithRetry(ai: GoogleGenAI, base64Data: string, mimeType: string) {
   const imagePart = {
     inlineData: {
@@ -125,141 +270,44 @@ async function callGeminiWithRetry(ai: GoogleGenAI, base64Data: string, mimeType
     text: 'Inspect this image carefully for classroom waste segregation. Identify the main waste object or each distinct visible waste item separately, detect unrelated or unclear images honestly, and return structured JSON matching the schema.',
   };
 
+  const candidates: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayMs: number }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 700 },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 1600 },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 900 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 0 },
+  ];
+
   let lastError: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let i = 0; i < candidates.length; i += 1) {
+    const attemptCfg = candidates[i];
     try {
-      return await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await ai.models.generateContent({
+        model: attemptCfg.model,
         contents: { parts: [imagePart, textPart] },
         config: {
           systemInstruction: SYSTEM_INSTRUCTION,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          ...(attemptCfg.thinkingLevel
+            ? { thinkingConfig: { thinkingLevel: attemptCfg.thinkingLevel } }
+            : {}),
           responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              status: {
-                type: Type.STRING,
-                description:
-                  'Must be one of: classified, multiple_items, not_waste, unclear',
-              },
-              identifiedObject: {
-                type: Type.STRING,
-                description:
-                  'Name of the main waste object, summary for multiple items, or brief description of unrelated/unclear scene.',
-              },
-              wasteCategory: {
-                type: Type.STRING,
-                description:
-                  'Must be one of: Paper, Plastic, Metal, Organic Waste, General Waste, or None (when status is not_waste, unclear, or mixed multiple_items).',
-              },
-              confidenceEstimate: {
-                type: Type.INTEGER,
-                description:
-                  'Estimated AI visual certainty from 0 to 100 (0 when not_waste, unclear, or mixed multiple_items).',
-              },
-              explanation: {
-                type: Type.STRING,
-                description:
-                  '1 to 2 plain-language sentences explaining the visual cues, or politely explaining why no waste was classified.',
-              },
-              recommendedBin: {
-                type: Type.STRING,
-                description:
-                  'Suggested campus disposal bin (e.g., "Blue Recycling Bin — Paper & Cardboard", "Amber Recycling Bin — Clean Plastics", "Teal Recycling Bin — Metal & Aluminum", "Forest Green Bin — Compost & Organics", "Slate Landfill Bin — General Waste", or "Separate by item below" / "No bin assigned").',
-              },
-              disposalTip: {
-                type: Type.STRING,
-                description:
-                  'Practical, safe recycling or disposal tip for preparing and binning the item.',
-              },
-              safetyNote: {
-                type: Type.STRING,
-                description:
-                  'Short practical safety note (e.g. sharp edges, leftover liquids, e-waste/battery warning, or general safe handling). Empty string if none needed.',
-              },
-              multiItemNote: {
-                type: Type.STRING,
-                description:
-                  'Short summary list of detected items when status is multiple_items; empty string otherwise.',
-              },
-              detectedItems: {
-                type: Type.ARRAY,
-                description:
-                  'Array of each distinct waste item identified in the image (1 item when classified, 2-6 items when multiple_items, empty array when not_waste or unclear).',
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    identifiedObject: {
-                      type: Type.STRING,
-                      description: 'Specific name of this individual waste item.',
-                    },
-                    wasteCategory: {
-                      type: Type.STRING,
-                      description:
-                        'Must be one of: Paper, Plastic, Metal, Organic Waste, General Waste.',
-                    },
-                    confidenceEstimate: {
-                      type: Type.INTEGER,
-                      description:
-                        'Estimated AI visual certainty (45 to 100) for this specific item.',
-                    },
-                    explanation: {
-                      type: Type.STRING,
-                      description: 'Brief 1-sentence reason for this item classification.',
-                    },
-                    recommendedBin: {
-                      type: Type.STRING,
-                      description: 'Suggested disposal bin for this specific item.',
-                    },
-                    disposalTip: {
-                      type: Type.STRING,
-                      description: 'Safe, practical recycling or disposal tip for this item.',
-                    },
-                  },
-                  required: [
-                    'identifiedObject',
-                    'wasteCategory',
-                    'confidenceEstimate',
-                    'explanation',
-                    'recommendedBin',
-                    'disposalTip',
-                  ],
-                },
-              },
-            },
-            required: [
-              'status',
-              'identifiedObject',
-              'wasteCategory',
-              'confidenceEstimate',
-              'explanation',
-              'recommendedBin',
-              'disposalTip',
-              'safetyNote',
-              'multiItemNote',
-              'detectedItems',
-            ],
-          },
+          responseSchema: RESPONSE_SCHEMA,
         },
       });
+      const text = stripJsonCodeFences(response.text ?? '');
+      if (!text) {
+        throw new Error('EMPTY_MODEL_RESPONSE');
+      }
+      // Verify JSON parses cleanly before returning
+      JSON.parse(text);
+      return { text };
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        msg.includes('400') ||
-        msg.includes('401') ||
-        msg.includes('403') ||
-        msg.includes('404') ||
-        msg.includes('429') ||
-        msg.includes('RESOURCE_EXHAUSTED') ||
-        msg.includes('API_KEY_INVALID') ||
-        msg.includes('PERMISSION_DENIED')
-      ) {
+      if (isNonRetryableGeminiError(err)) {
         throw err;
       }
-      if (attempt === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 650));
+      if (i < candidates.length - 1 && attemptCfg.delayMs > 0) {
+        const jitter = Math.floor(Math.random() * 250);
+        await new Promise((resolve) => setTimeout(resolve, attemptCfg.delayMs + jitter));
       }
     }
   }
@@ -285,10 +333,10 @@ const VALID_ITEM_CATEGORIES = new Set([
 
 const DEFAULT_BINS: Record<string, string> = {
   Paper: 'Blue Recycling Bin — Paper & Cardboard',
-  Plastic: 'Amber Recycling Bin — Clean Plastics',
-  Metal: 'Teal Recycling Bin — Metal & Aluminum',
-  'Organic Waste': 'Forest Green Bin — Compost & Organics',
-  'General Waste': 'Slate Landfill Bin — General Waste',
+  Plastic: 'Yellow Recycling Bin — Clean Plastics',
+  Metal: 'Grey Recycling Bin — Metal & Aluminum',
+  'Organic Waste': 'Green Compost Bin — Organics & Food Scraps',
+  'General Waste': 'Neutral Grey Landfill Bin — General Waste',
 };
 
 async function createServer() {
@@ -334,14 +382,15 @@ async function createServer() {
       return;
     }
 
-    const mimeType = body.mimeType.trim().toLowerCase();
-    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+    const rawMime = body.mimeType.trim().toLowerCase();
+    if (!ALLOWED_MIME_TYPES.has(rawMime)) {
       res.status(400).json({
         error: 'Unsupported image format. Please upload a JPEG, PNG, WebP, or GIF image.',
         code: 'UNSUPPORTED_MIME_TYPE',
       });
       return;
     }
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
 
     const cleanedBase64 = body.imageBase64
       .replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '')
@@ -364,14 +413,7 @@ async function createServer() {
 
     try {
       const response = await callGeminiWithRetry(ai, cleanedBase64, mimeType);
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        res.status(502).json({
-          error: 'The AI model returned an empty response. Please try scanning the item again.',
-          code: 'EMPTY_MODEL_RESPONSE',
-        });
-        return;
-      }
+      const rawText = response.text;
 
       const parsed = JSON.parse(rawText) as {
         status?: unknown;
@@ -624,6 +666,15 @@ async function createServer() {
           error:
             'Gemini API authentication failed. Please verify GEMINI_API_KEY in Settings > Secrets.',
           code: 'API_KEY_INVALID',
+        });
+        return;
+      }
+
+      if (isTransientHighDemandError(err)) {
+        res.status(503).json({
+          error:
+            'The Gemini Vision service is temporarily busy due to high demand. Please click Retry in a few seconds, or explore Demo Mode.',
+          code: 'SERVICE_BUSY',
         });
         return;
       }
